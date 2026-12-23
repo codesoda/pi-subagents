@@ -32,19 +32,6 @@ export interface PersistedSubagentLineage {
   parent_agent_id: string | null;
 }
 
-/**
- * Pi versions supported by this fork expose NewSessionOptions on newSession(),
- * but not yet on SessionManager.create(). Replacing the constructor-created,
- * still-unflushed header here records parentSession without creating an orphan
- * file or inheriting any parent messages.
- */
-export function attachParentSession(
-  sessionManager: SessionManager,
-  parentSessionFile: string | undefined,
-): void {
-  if (parentSessionFile) sessionManager.newSession({ parentSession: parentSessionFile });
-}
-
 export function appendSubagentLineage(
   sessionManager: SessionManager,
   agentId: string,

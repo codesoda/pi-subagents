@@ -37,4 +37,3 @@ export function collectAgentLaunchMetadata(
   );
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }
-

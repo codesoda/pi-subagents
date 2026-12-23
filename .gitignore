@@ -23,6 +23,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+.scratch
 
 # Temporary files
 *.tmp
@@ -31,10 +32,12 @@ Thumbs.db
 .claude
 .vscode
 coverage/
+
+# Benchmark output — absolute timings are machine-specific, never committed
+test/perf/.results/
 .gitnexus
 .pi/subagents.json
 
 # Pi internal files
 progress.md
-AGENTS.md
 CLAUDE.md

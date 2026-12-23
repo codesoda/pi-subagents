@@ -11,9 +11,14 @@ import {
   getUserAgentNames,
   isDefaultsDisabled,
   isValidType,
+  NO_FALLBACK,
   registerAgents,
+  resolveEnabledTypeIn,
+  resolveSpawnType,
+  resolveSpawnTypeIn,
   resolveType,
   setDefaultsDisabled,
+  setFallbackSubagent,
 } from "../src/agent-types.js";
 import { DEFAULT_AGENTS } from "../src/default-agents.js";
 import type { AgentConfig } from "../src/types.js";
@@ -66,7 +71,7 @@ describe("agent type registry", () => {
     it("case-insensitive lookup works for getAgentConfig", () => {
       const config = getAgentConfig("explore");
       expect(config?.name).toBe("Explore");
-      expect(config?.model).toBe("anthropic/claude-haiku-4-5-20251001");
+      expect(config?.description).toContain("Fast read-only search agent");
     });
 
     it("resolveType returns canonical key or undefined", () => {
@@ -91,9 +96,19 @@ describe("agent type registry", () => {
       expect(config.builtinToolNames).not.toContain("write");
     });
 
-    it("Explore has haiku model in config", () => {
-      const cfg = getAgentConfig("Explore");
-      expect(cfg?.model).toBe("anthropic/claude-haiku-4-5-20251001");
+    it("Explore inherits the session model, as in Claude Code", () => {
+      // A pin outranks the caller and resolves across providers, which ran every
+      // Explore on another provider's Haiku (#175, #350).
+      expect(getAgentConfig("Explore")?.model).toBeUndefined();
+    });
+
+    // Claude Code parity: its general-purpose has `tools: ["*"]` and so keeps the
+    // Agent tool, while Explore and Plan list it in `disallowedTools`. Delegation
+    // grants general-purpose nothing it lacks — it already has every tool.
+    it("lets general-purpose delegate, and keeps Explore and Plan from it", () => {
+      expect(getAgentConfig("general-purpose")?.allowedSubagents).toBe("all");
+      expect(getAgentConfig("Explore")?.allowedSubagents).toBeUndefined();
+      expect(getAgentConfig("Plan")?.allowedSubagents).toBeUndefined();
     });
 
     it("default agents are marked isDefault", () => {
@@ -298,6 +313,21 @@ describe("agent type registry", () => {
       expect(config.builtinToolNames).toEqual(BUILTIN_TOOL_NAMES);
     });
 
+    // The documented opt-out: a general-purpose.md without `allowed_subagents`
+    // replaces the built-in outright. It must not inherit the built-in's
+    // delegation, nor its `isDefault`, which the runner's workflow gate keys on.
+    it("a general-purpose override without allowed_subagents does not delegate", () => {
+      registerAgents(new Map([["general-purpose", makeAgentConfig({
+        name: "general-purpose",
+        description: "Custom general-purpose",
+      })]]));
+
+      const config = getAgentConfig("general-purpose");
+      expect(config?.description).toBe("Custom general-purpose");
+      expect(config?.allowedSubagents).toBeUndefined();
+      expect(config?.isDefault).not.toBe(true);
+    });
+
     it("disabled agent is excluded from available types", () => {
       const agents = new Map([["Plan", makeAgentConfig({
         name: "Plan",
@@ -371,6 +401,118 @@ describe("agent type registry", () => {
 
     it("has no duplicate entries", () => {
       expect(new Set(BUILTIN_TOOL_NAMES).size).toBe(BUILTIN_TOOL_NAMES.length);
+    });
+  });
+});
+
+describe("resolveSpawnType — fail-closed dispatch (#183)", () => {
+  afterEach(() => {
+    setFallbackSubagent(undefined);
+    setDefaultsDisabled(false);
+    registerAgents(new Map());
+  });
+
+  const roster = () => new Map([
+    ["scout", makeAgentConfig({ name: "scout" })],
+    ["retired", makeAgentConfig({ name: "retired", enabled: false })],
+    ["router", makeAgentConfig({ name: "router" })],
+  ]);
+
+  it("resolves an enabled type case-insensitively", () => {
+    registerAgents(roster());
+    expect(resolveSpawnType("SCOUT")).toEqual({ ok: true, type: "scout" });
+  });
+
+  it("falls back to general-purpose when unset, reporting what was asked for", () => {
+    registerAgents(roster());
+    expect(resolveSpawnType("typoo")).toEqual({
+      ok: true, type: "general-purpose", fellBackFrom: "typoo",
+    });
+  });
+
+  it("rejects unknown types under `none` and names what is available", () => {
+    registerAgents(roster());
+    setFallbackSubagent(NO_FALLBACK);
+    const r = resolveSpawnType("typoo");
+    expect(r.ok).toBe(false);
+    if (r.ok) throw new Error("expected rejection");
+    expect(r.message).toContain('Unknown or disabled agent type: "typoo"');
+    expect(r.message).toContain("scout");
+    expect(r.message).not.toContain("retired"); // disabled agents aren't offered
+  });
+
+  it("treats a disabled type as unresolvable, not as a valid name", () => {
+    // Regression: the old path used resolveType(), which ignores `enabled`, so a
+    // disabled agent dispatched with its own prompt and general-purpose's tools.
+    registerAgents(roster());
+    expect(resolveSpawnType("retired")).toEqual({
+      ok: true, type: "general-purpose", fellBackFrom: "retired",
+    });
+    setFallbackSubagent(NO_FALLBACK);
+    expect(resolveSpawnType("retired").ok).toBe(false);
+  });
+
+  it("refuses to guess between two types differing only by case", () => {
+    registerAgents(new Map([
+      ["Scout", makeAgentConfig({ name: "Scout" })],
+      ["scout", makeAgentConfig({ name: "scout" })],
+    ]));
+    // An exact match is still unambiguous...
+    expect(resolveSpawnType("scout")).toEqual({ ok: true, type: "scout" });
+    // ...but a differently-cased spelling matches both, so it must not pick one.
+    expect(resolveSpawnType("SCOUT").ok).toBe(true);
+    expect(resolveSpawnType("SCOUT")).toEqual({
+      ok: true, type: "general-purpose", fellBackFrom: "SCOUT",
+    });
+  });
+
+  it("routes unresolvable types to a named fallback agent", () => {
+    registerAgents(roster());
+    setFallbackSubagent("router");
+    expect(resolveSpawnType("typoo")).toEqual({
+      ok: true, type: "router", fellBackFrom: "typoo",
+    });
+  });
+
+  it("fails loudly when the configured fallback is itself unusable", () => {
+    // Explicit configuration that cannot work is a misconfiguration, not a
+    // second chance to guess — never a silent drop to general-purpose.
+    registerAgents(roster());
+    setFallbackSubagent("retired");
+    const r = resolveSpawnType("typoo");
+    expect(r.ok).toBe(false);
+    if (r.ok) throw new Error("expected rejection");
+    expect(r.message).toContain("fallbackSubagent");
+  });
+
+  it("treats a missing type like any other unresolvable one", () => {
+    // Before this setting existed an empty type fell back like a typo; only
+    // opting in should change that, so the default must stay permissive.
+    registerAgents(roster());
+    for (const empty of ["", "   ", undefined]) {
+      expect(resolveSpawnType(empty)).toMatchObject({ ok: true, type: "general-purpose" });
+    }
+
+    setFallbackSubagent(NO_FALLBACK);
+    for (const empty of ["", "   ", undefined]) {
+      const r = resolveSpawnType(empty);
+      expect(r.ok).toBe(false);
+      if (r.ok) throw new Error("expected rejection");
+      expect(r.message).toContain("No agent type given");
+    }
+  });
+
+  it("resolves strictly regardless of the setting, for nested delegation", () => {
+    // Nested delegation uses this seam so a project-level fallback can't hand a
+    // nested caller an agent its allowlist never named.
+    const registry = roster();
+    setFallbackSubagent("router");
+    expect(resolveEnabledTypeIn(registry, "typoo")).toBeUndefined();
+    expect(resolveEnabledTypeIn(registry, "retired")).toBeUndefined();
+    expect(resolveEnabledTypeIn(registry, " SCOUT ")).toBe("scout");
+    // ...while the policy layer still honors it.
+    expect(resolveSpawnTypeIn(registry, "typoo")).toEqual({
+      ok: true, type: "router", fellBackFrom: "typoo",
     });
   });
 });

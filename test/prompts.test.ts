@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAgentConfig, registerAgents } from "../src/agent-types.js";
-import { buildAgentPrompt } from "../src/prompts.js";
+import { buildAgentPrompt, inheritableParentPrompt, withoutSessionSections } from "../src/prompts.js";
 import type { AgentConfig, EnvInfo } from "../src/types.js";
 
 const env: EnvInfo = {
@@ -62,8 +62,18 @@ describe("buildAgentPrompt", () => {
     expect(prompt).toContain("<sub_agent_context>");
     expect(prompt).not.toContain("<inherited_system_prompt>");
     expect(prompt).not.toContain("READ-ONLY");
-    // Empty systemPrompt means no <agent_instructions> section
+    // Empty systemPrompt means no <agent_instructions> section, and no
+    // re-delegation line unless the runner says this agent can spawn.
     expect(prompt).not.toContain("<agent_instructions>");
+    expect(prompt).not.toContain("re-delegate");
+  });
+
+  it("adds Claude Code's re-delegation line when the agent can delegate", () => {
+    const config = getDefaultConfig("general-purpose");
+    const prompt = buildAgentPrompt(config, "/workspace", env, "Parent.", { delegationGuideline: true });
+    expect(prompt).toContain(
+      "You are already the dedicated agent for this task. Do the work directly — do not re-delegate your entire assignment to another single subagent.",
+    );
   });
 
   it("general-purpose without parent prompt falls back to generic base", () => {
@@ -387,5 +397,162 @@ describe("buildAgentPrompt", () => {
         expect(tagIndex).toBeLessThan(envIndex);
       }
     });
+  });
+
+  // #187: the inherited parent prompt names the main checkout as cwd, so a
+  // worktree agent needs to be told which of the two paths is really its own.
+  describe("worktree isolation block", () => {
+    function worktreeConfig(promptMode: "append" | "replace"): AgentConfig {
+      return {
+        name: "test-agent",
+        description: "Test",
+        builtinToolNames: [],
+        extensions: true,
+        skills: true,
+        systemPrompt: "Custom instructions.",
+        promptMode,
+        inheritContext: false,
+        runInBackground: false,
+        isolated: false,
+      };
+    }
+
+    it("is absent without a worktree base", () => {
+      for (const promptMode of ["replace", "append"] as const) {
+        const prompt = buildAgentPrompt(worktreeConfig(promptMode), "/wt/copy", env, "Parent.", {});
+        expect(prompt).not.toContain("<worktree_isolation>");
+      }
+    });
+
+    it("names the parent checkout and follows the env block in both modes", () => {
+      for (const promptMode of ["replace", "append"] as const) {
+        const prompt = buildAgentPrompt(worktreeConfig(promptMode), "/wt/copy", env, "Parent.", {
+          worktreeBase: "/repo",
+        });
+        expect(prompt).toContain("isolated git worktree copy of /repo");
+        expect(prompt).toContain("never in /repo, even if other instructions name that path");
+        expect(prompt.indexOf("<worktree_isolation>")).toBeGreaterThan(prompt.indexOf("Working directory: /wt/copy"));
+      }
+    });
+
+    it("stays out of the cacheable inherited prefix", () => {
+      const prompt = buildAgentPrompt(worktreeConfig("append"), "/wt/copy", env, "Parent prompt.", {
+        worktreeBase: "/repo",
+      });
+      expect(prompt.startsWith("Parent prompt.")).toBe(true);
+      expect(prompt.indexOf("<worktree_isolation>")).toBeGreaterThan(prompt.indexOf("<sub_agent_context>"));
+    });
+  });
+
+  describe("workflow child block", () => {
+    function childConfig(promptMode: "append" | "replace"): AgentConfig {
+      return {
+        name: "test-agent",
+        description: "Test",
+        builtinToolNames: [],
+        extensions: true,
+        skills: true,
+        systemPrompt: "Custom instructions.",
+        promptMode,
+        inheritContext: false,
+        runInBackground: false,
+        isolated: false,
+      };
+    }
+
+    it("is absent for an ordinary subagent, whose output a person reads", () => {
+      for (const promptMode of ["replace", "append"] as const) {
+        const prompt = buildAgentPrompt(childConfig(promptMode), "/workspace", env, "Parent.", {});
+        expect(prompt).not.toContain("<workflow_child>");
+      }
+    });
+
+    it("tells a workflow child its final message is the return value, in both modes", () => {
+      for (const promptMode of ["replace", "append"] as const) {
+        const prompt = buildAgentPrompt(childConfig(promptMode), "/workspace", env, "Parent.", {
+          workflowChild: true,
+        });
+        expect(prompt).toContain("<workflow_child>");
+        expect(prompt).toContain("Your final message IS the return value");
+        expect(prompt).toContain("no preamble");
+        expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf("Working directory: /workspace"));
+      }
+    });
+
+    it("stays out of the cacheable inherited prefix", () => {
+      const prompt = buildAgentPrompt(childConfig("append"), "/workspace", env, "Parent prompt.", {
+        workflowChild: true,
+      });
+      expect(prompt.startsWith("Parent prompt.")).toBe(true);
+      expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf("<sub_agent_context>"));
+    });
+
+    it("composes with worktree isolation rather than displacing it", () => {
+      const prompt = buildAgentPrompt(childConfig("append"), "/wt/copy", env, "Parent.", {
+        worktreeBase: "/repo",
+        workflowChild: true,
+      });
+      expect(prompt).toContain("<worktree_isolation>");
+      expect(prompt.indexOf("<workflow_child>")).toBeGreaterThan(prompt.indexOf("<worktree_isolation>"));
+    });
+  });
+});
+
+const preamble = "You are pi.\n\n<project_context>\nRules.\n</project_context>";
+const skills = "<skills>\n<available_skills>\n  <skill><name>a</name></skill>\n</available_skills>\n</skills>";
+// pi >= 1.9.1 renders it between `skills` and `cwd`, from the session's own model.
+const model = "<model>\nYou are powered by the model M (provider: p).\n</model>";
+const ext = "<extension_instructions>\nX\n</extension_instructions>";
+
+describe("inheritableParentPrompt", () => {
+
+  it("drops the skills, cwd and extension sections", () => {
+    const rendered = `${preamble}\n\n${skills}\n\n<cwd>\n/work\n</cwd>\n\n<extension_instructions>\nX\n</extension_instructions>`;
+    expect(inheritableParentPrompt(rendered, "/work")).toBe(preamble);
+  });
+
+  it("drops the skills and model sections pi >= 1.9.1 renders before cwd (#496)", () => {
+    const rendered = `${preamble}\n\n${skills}\n\n${model}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
+    expect(inheritableParentPrompt(rendered, "/work")).toBe(preamble);
+  });
+
+  it("drops the model section when there are no skills", () => {
+    expect(inheritableParentPrompt(`${preamble}\n\n${model}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(preamble);
+  });
+
+  it("keeps a tagged block the preamble itself ends in", () => {
+    const custom = "You are pi.\n\n<guidelines>\nBe brief.\n</guidelines>";
+    expect(inheritableParentPrompt(`${custom}\n\n${model}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(custom);
+  });
+
+  it("drops the cwd section when there are no skills", () => {
+    expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(preamble);
+  });
+
+  it("matches the cwd as pi renders it on Windows", () => {
+    expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\nC:/work\n</cwd>`, "C:\\work")).toBe(preamble);
+  });
+
+  it("returns a prompt without the cwd section unchanged", () => {
+    const forced = `${preamble}\n\n${skills}`;
+    expect(inheritableParentPrompt(forced, "/work")).toBe(forced);
+    expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\n/other\n</cwd>`, "/work")).toContain("/other");
+  });
+});
+
+describe("withoutSessionSections", () => {
+  it("drops the model and cwd sections and keeps the skills and extension sections", () => {
+    const rendered = `${preamble}\n\n${skills}\n\n${model}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
+    expect(withoutSessionSections(rendered, "/work")).toBe(`${preamble}\n\n${skills}\n\n${ext}`);
+  });
+
+  it("drops only the cwd section from a prompt without a model section (pi < 1.9.1)", () => {
+    const rendered = `${preamble}\n\n${skills}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
+    expect(withoutSessionSections(rendered, "/work")).toBe(`${preamble}\n\n${skills}\n\n${ext}`);
+  });
+
+  it("returns a prompt without the cwd section unchanged", () => {
+    const forced = `${preamble}\n\n${model}`;
+    expect(withoutSessionSections(forced, "/work")).toBe(forced);
   });
 });

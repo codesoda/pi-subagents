@@ -20,6 +20,13 @@ export const DEFAULT_AGENTS: Map<string, AgentConfig> = new Map([
       // Setting them to false would lock callsite intent (see resolveAgentInvocationConfig in invocation-config.ts).
       extensions: true,
       skills: true,
+      // Claude Code's general-purpose (`tools: ["*"]`) keeps its Agent tool;
+      // Explore and Plan disallow it. Delegation grants this agent nothing it
+      // lacks — it already has every tool — so the privilege-boundary reason
+      // nesting is opt-in for custom agents does not apply here.
+      allowedSubagents: "all",
+      // Claude Code's closing "do not re-delegate" line is added by the runner
+      // (`PromptExtras.delegationGuideline`), only when this agent can spawn.
       systemPrompt: "",
       promptMode: "append",
       isDefault: true,
@@ -34,7 +41,9 @@ export const DEFAULT_AGENTS: Map<string, AgentConfig> = new Map([
       builtinToolNames: READ_ONLY_TOOLS,
       extensions: true,
       skills: true,
-      model: "anthropic/claude-haiku-4-5-20251001",
+      // No model: Explore inherits the session's, as in Claude Code. A pin here
+      // outranked the caller and resolved through any provider with a key
+      // (#175, #350); a same-named agent file can still pin one.
       systemPrompt: `# CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS
 You are a file search specialist. You excel at thoroughly navigating and exploring codebases.
 Your role is EXCLUSIVELY to search and analyze existing code. You do NOT have access to file editing tools.

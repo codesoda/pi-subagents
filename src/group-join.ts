@@ -126,6 +126,12 @@ export class GroupJoinManager {
     this.groups.delete(groupId);
   }
 
+  /** Whether `agentId` has completed and its group is holding the result back. */
+  isHolding(agentId: string): boolean {
+    const groupId = this.agentToGroup.get(agentId);
+    return groupId !== undefined && this.groups.get(groupId)?.completedRecords.has(agentId) === true;
+  }
+
   /**
    * Remove an agent before its record ID is reused for a resumed run.
    * Returns true when a completed result was being held by the group so the

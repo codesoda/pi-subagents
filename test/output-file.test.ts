@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendPromptEntry, encodeCwd, streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
+import { encodeCwd, streamToOutputFile, writeInitialEntry } from "../src/output-file.js";
 
 describe("encodeCwd", () => {
   it("encodes a POSIX absolute path by stripping the leading slash and replacing separators", () => {
@@ -52,7 +52,7 @@ describe("encodeCwd", () => {
  * helpers to mutate state and fire events deterministically.
  */
 function makeFakeSession(initialMessages: unknown[] = []) {
-  const messages: unknown[] = [...initialMessages];
+  let messages: unknown[] = [...initialMessages];
   let cb: ((event: unknown) => void) | null = null;
   return {
     get messages() {
@@ -67,8 +67,9 @@ function makeFakeSession(initialMessages: unknown[] = []) {
     push(...msgs: unknown[]) {
       messages.push(...msgs);
     },
-    replace(...msgs: unknown[]) {
-      messages.splice(0, messages.length, ...msgs);
+    /** Swap the whole array, like pi's compaction (`agent.state.messages = ...`). */
+    replaceAll(msgs: unknown[]) {
+      messages = msgs;
     },
     fire(event: unknown) {
       cb?.(event);
@@ -78,6 +79,9 @@ function makeFakeSession(initialMessages: unknown[] = []) {
     },
   };
 }
+
+/** Drain the microtask queue (the compaction re-anchor is deferred one tick). */
+const microtask = () => Promise.resolve();
 
 describe("streamToOutputFile", () => {
   let tmp: string;
@@ -154,99 +158,93 @@ describe("streamToOutputFile", () => {
     expect(readEntries()).toHaveLength(1);
   });
 
-  it("can continue an existing transcript without replaying prior session messages", () => {
-    const session = makeFakeSession([
-      { role: "user", content: "do the thing" },
-      { role: "assistant", content: [{ type: "text", text: "first" }] },
-    ]);
-    const cleanup = streamToOutputFile(session as never, outPath, "agent-1", "/work", session.messages.length);
+  // ---- Compaction (#145): pi replaces session.messages with a shorter,
+  // summarized array; streaming must survive it. Event sequences below mirror
+  // pi's real order of operations (verified against agent-session 0.80.6).
+
+  it("resumes streaming after compaction shrinks the message array (#145)", async () => {
+    const session = makeFakeSession([{ role: "user", content: "go" }]);
+    streamToOutputFile(session as never, outPath, "agent-1", "/work");
 
     session.push(
-      { role: "user", content: "continue" },
-      { role: "assistant", content: [{ type: "text", text: "second" }] },
+      { role: "assistant", content: [{ type: "text", text: "one" }] },
+      { role: "user", content: "q2" },
+      { role: "assistant", content: [{ type: "text", text: "two" }] },
     );
+    session.fire({ type: "turn_end" }); // 4 messages flushed
+
+    // Compaction: summary + kept tail, much shorter than what was written.
+    session.fire({ type: "compaction_start", reason: "manual" });
+    session.replaceAll([
+      { role: "user", content: "summary of earlier turns" },
+      { role: "assistant", content: [{ type: "text", text: "two" }] },
+    ]);
+    session.fire({ type: "compaction_end", reason: "manual", aborted: false, result: { summary: "s" } });
+    await microtask();
+
+    session.push({ role: "assistant", content: [{ type: "text", text: "AFTER" }] });
     session.fire({ type: "turn_end" });
-    cleanup();
 
     const entries = readEntries();
-    expect(entries).toHaveLength(3);
-    expect((entries[1].message as any).content).toBe("continue");
-    expect((entries[2].message as any).content[0].text).toBe("second");
+    // initial + one + q2 + two + AFTER — the kept tail is NOT re-written.
+    expect(entries).toHaveLength(5);
+    expect(JSON.stringify(entries.at(-1))).toContain("AFTER");
   });
 
-  it("re-anchors a resumed transcript after pre-prompt compaction", () => {
-    const session = makeFakeSession([
-      { role: "user", content: "old prompt" },
-      { role: "assistant", content: [{ type: "text", text: "old answer" }] },
-    ]);
-    appendPromptEntry(outPath, "agent-1", "continue", "/work");
-    const cleanup = streamToOutputFile(
-      session as never,
-      outPath,
-      "agent-1",
-      "/work",
-      session.messages.length + 1,
-      true,
-      () => true,
-    );
+  it("flushes the not-yet-written tail before compaction discards it (#145)", () => {
+    const session = makeFakeSession([{ role: "user", content: "go" }]);
+    streamToOutputFile(session as never, outPath, "agent-1", "/work");
 
-    // Pi may replace the old message array during prompt preflight. It emits
-    // agent_start before installing the resumed user prompt.
-    session.replace({ role: "custom", content: "compaction summary" });
-    session.fire({ type: "agent_start" });
-    session.push(
-      { role: "user", content: "continue" },
-      { role: "assistant", content: [{ type: "text", text: "new answer" }] },
-    );
-    session.fire({ type: "turn_end" });
-    cleanup();
+    // A message lands with no turn_end yet (e.g. overflow mid-turn)...
+    session.push({ role: "assistant", content: [{ type: "text", text: "tail-before-compact" }] });
+    expect(readEntries()).toHaveLength(1);
 
-    const entries = readEntries();
-    expect(entries).toHaveLength(3);
-    expect((entries[1].message as any).content).toBe("continue");
-    expect((entries[2].message as any).content[0].text).toBe("new answer");
+    // ...then compaction starts: the tail must reach the file before the array is replaced.
+    session.fire({ type: "compaction_start", reason: "overflow" });
+    expect(JSON.stringify(readEntries().at(-1))).toContain("tail-before-compact");
   });
 
-  it("keeps overflow-recovery output before reserving the resumed user prompt", () => {
-    const session = makeFakeSession([
-      { role: "user", content: "old" },
-      { role: "assistant", content: [{ type: "text", text: "aborted old answer" }] },
+  it("re-anchors after the overflow-retry trim, not at compaction_end (#145)", async () => {
+    const session = makeFakeSession([{ role: "user", content: "go" }]);
+    streamToOutputFile(session as never, outPath, "agent-1", "/work");
+
+    session.push({ role: "assistant", content: [{ type: "text", text: "big" }] });
+    session.fire({ type: "turn_end" });
+
+    // pi's overflow-retry order: compaction_end fires, THEN the trailing error
+    // assistant message is sliced off. A synchronous anchor would sit one past
+    // the trimmed array and skip the first post-compaction message.
+    session.fire({ type: "compaction_start", reason: "overflow" });
+    session.replaceAll([
+      { role: "user", content: "summary" },
+      { role: "assistant", content: [{ type: "text", text: "err" }], stopReason: "error" },
     ]);
-    let reserve = false;
-    const cleanup = streamToOutputFile(
-      session as never,
-      outPath,
-      "agent-1",
-      "/work",
-      session.messages.length + 1,
-      true,
-      () => {
-        const value = reserve;
-        reserve = false;
-        return value;
-      },
-    );
+    session.fire({ type: "compaction_end", reason: "overflow", aborted: false, result: { summary: "s" }, willRetry: true });
+    session.replaceAll([{ role: "user", content: "summary" }]); // the post-emit trim
+    await microtask();
 
-    session.replace({ role: "custom", content: "compaction summary" });
-    session.fire({ type: "agent_start" });
-    session.push({ role: "assistant", content: [{ type: "text", text: "recovery output" }] });
+    session.push({ role: "assistant", content: [{ type: "text", text: "RETRY-ANSWER" }] });
     session.fire({ type: "turn_end" });
 
-    appendPromptEntry(outPath, "agent-1", "continue", "/work");
-    reserve = true;
-    session.fire({ type: "agent_start" });
-    session.push(
-      { role: "user", content: "continue" },
-      { role: "assistant", content: [{ type: "text", text: "resumed answer" }] },
-    );
+    expect(JSON.stringify(readEntries().at(-1))).toContain("RETRY-ANSWER");
+  });
+
+  it("does not re-anchor on aborted or failed compaction (#145)", async () => {
+    const session = makeFakeSession([{ role: "user", content: "go" }]);
+    streamToOutputFile(session as never, outPath, "agent-1", "/work");
+
+    session.fire({ type: "compaction_start", reason: "manual" });
+    // Aborted/failed: session.messages is left untouched by pi.
+    session.fire({ type: "compaction_end", reason: "manual", aborted: true, result: undefined });
+    session.fire({ type: "compaction_end", reason: "manual", aborted: false, result: undefined, errorMessage: "boom" });
+    await microtask();
+
+    session.push({ role: "assistant", content: [{ type: "text", text: "still-streaming" }] });
     session.fire({ type: "turn_end" });
-    cleanup();
 
     const entries = readEntries();
-    expect(entries).toHaveLength(4);
-    expect((entries[1].message as any).content[0].text).toBe("recovery output");
-    expect((entries[2].message as any).content).toBe("continue");
-    expect((entries[3].message as any).content[0].text).toBe("resumed answer");
+    expect(entries).toHaveLength(2); // nothing skipped, nothing duplicated
+    expect(JSON.stringify(entries.at(-1))).toContain("still-streaming");
   });
 
   it("cleanup() does a final flush and detaches the subscription", () => {
@@ -265,5 +263,34 @@ describe("streamToOutputFile", () => {
     session.push({ role: "assistant", content: [{ type: "text", text: "ghost" }] });
     session.fire({ type: "turn_end" });
     expect(readEntries()).toHaveLength(2);
+  });
+
+  // A background resume reuses the agent's existing transcript and its existing
+  // session, which already holds every prior turn. Anchoring at the default 1
+  // would re-emit that whole history into the file behind the new run's turns.
+  it("starts at the given index so a resume appends only its own turns", () => {
+    const prior = [
+      { role: "user", content: "do the thing" },
+      { role: "assistant", content: [{ type: "text", text: "first answer" }] },
+      { role: "user", content: "and again" },
+      { role: "assistant", content: [{ type: "text", text: "second answer" }] },
+    ];
+    const session = makeFakeSession(prior);
+    streamToOutputFile(session as never, outPath, "agent-1", "/work", session.messages.length);
+
+    // The resumed prompt lands as an ordinary user message at the anchor index.
+    session.push({ role: "user", content: "keep going" });
+    session.push({ role: "assistant", content: [{ type: "text", text: "third answer" }] });
+    session.fire({ type: "turn_end" });
+
+    const entries = readEntries();
+    // Initial entry from beforeEach + exactly the two new messages — none of the
+    // four the session was already carrying.
+    expect(entries).toHaveLength(3);
+    const body = JSON.stringify(entries);
+    expect(body).toContain("keep going");
+    expect(body).toContain("third answer");
+    expect(body).not.toContain("first answer");
+    expect(body).not.toContain("second answer");
   });
 });

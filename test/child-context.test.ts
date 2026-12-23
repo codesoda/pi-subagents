@@ -13,7 +13,7 @@ describe("child session async context", () => {
     expect(inChildSessionContext()).toBe(false);
   });
 
-  it("prevents a nested resource loader from creating another extension manager", async () => {
+  it("prevents a child resource load from creating another extension manager", async () => {
     const pi = new Proxy({}, {
       get: vi.fn(() => {
         throw new Error("child extension factory must be a no-op");

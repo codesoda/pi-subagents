@@ -36,12 +36,13 @@
  *
  * ONE PARAMETERIZED RUNNER
  * ------------------------
- * The same `runPrintMode()` covers built-in agent types, `.pi/agents/*.md`
- * frontmatter agents, and inline-instruction agents — the difference is purely
+ * The same `runPrintMode()` covers built-in agent types, `.pi/agents/*.md` /
+ * `.agents/agents/*.md` frontmatter agents, and inline-instruction agents — the difference is purely
  * what you register in `beforeRun` and which `subagent_type` the `Agent` call
  * names. See `test/subagents-print-mode-e2e.test.ts` for usage.
  */
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,9 +54,9 @@ import {
   fauxAssistantMessage,
   fauxText,
   fauxToolCall,
-  getModel,
+  getCurrentSystemPrompt,
   type Model,
-  registerFauxProvider,
+  type SimpleStreamOptions,
   type ToolCall,
 } from "@earendil-works/pi-ai";
 import {
@@ -63,10 +64,14 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   DefaultResourceLoader,
+  type EventBus,
   getAgentDir,
+  type InlineExtension,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { fauxModelBackend } from "./faux-model-backend.js";
+import { getModel, registerFauxProvider } from "./pi-ai.js";
 
 /** Path to the pi-subagents extension entrypoint (repo `src/index.ts`). */
 const EXTENSION_PATH = fileURLToPath(new URL("../../src/index.ts", import.meta.url));
@@ -80,17 +85,32 @@ export interface ManagerHandle {
   getRecord(id: string): unknown;
 }
 
+/**
+ * Removes a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Async `rm`, because only it retries an
+ * EBUSY on the directory itself; `rmSync` retries only after ENOTEMPTY. Still
+ * fails if the directory stays held for about 5 s.
+ */
+export function removeSessionDir(dir: string): Promise<void> {
+  return rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
 export type FauxReply = string | FauxContentBlock | FauxContentBlock[] | AssistantMessage;
 
 /**
  * A context-branching responder. Invoked once per model call (parent OR child)
  * with that call's own `Context`, so it can decide what to emit from the prompt
- * it sees — order-independent, unlike a flat FIFO `steps` list.
+ * it sees — order-independent, unlike a flat FIFO `steps` list. `options` are
+ * the request options as they reached the provider (e.g. `cacheRetention`).
  */
 export type FauxResponder = (
   context: Context,
   state: { callCount: number },
+  options?: SimpleStreamOptions,
 ) => FauxReply | Promise<FauxReply>;
 
 export interface RunPrintModeOptions {
@@ -98,7 +118,7 @@ export interface RunPrintModeOptions {
   prompt: string;
   /**
    * Working directory for the run. Defaults to a fresh temp dir that `dispose()`
-   * removes. Pass a fixtures dir to make `.pi/agents/*.md` discoverable.
+   * removes. Pass a fixtures dir to make project custom agents discoverable.
    */
   cwd?: string;
   /** Parent host system prompt. Default: a minimal orchestrator prompt. */
@@ -132,14 +152,39 @@ export interface RunPrintModeOptions {
   timeoutMs?: number;
   /** Abort the parent (and forwarded children) externally. */
   signal?: AbortSignal;
+  /** Additional extension paths loaded only for this test run. */
+  extensionPaths?: string[];
+  /** Inline host extensions, e.g. pi's `createToolSearchExtension()`, which SDK sessions do not load. */
+  extensionFactories?: InlineExtension[];
+  /** Faux-mode `defaultTools` setting, e.g. `["+tool_search"]`. */
+  defaultTools?: string[];
+  /** Extension CLI flags, as `pi --name=value` sets them, e.g. `subagents-workflow-file`. */
+  flags?: Record<string, string>;
+  /**
+   * The parent's session manager. Default: in memory. Pass a file-backed one,
+   * such as `SessionManager.open(file)`, to reopen a session an earlier run
+   * left on disk.
+   */
+  sessionManager?: SessionManager;
+  /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
+  eventBus?: EventBus;
+  /** Called once after the real parent session is created and extensions are bound. */
+  onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
   /**
    * Force live mode against a specific provider/model (overrides PI_E2E_LIVE).
    * When omitted, live mode is on iff `PI_E2E_LIVE` is truthy. In live mode, if
    * neither this nor `PI_PROVIDER`+`PI_MODEL` is set, the model is left for pi to
    * resolve from your local config (settings default → first authed model) — i.e.
    * it picks up whatever your `pi` install is logged into, no env required.
+   *
+   * `false` pins the run faux even under `PI_E2E_LIVE=1`. A suite whose whole
+   * point is a scripted response — a provider error with no content, a
+   * three-level delegation chain — has nothing to gain from a real model and
+   * cannot assert anything once one answers instead. Without this, running the
+   * documented pre-publish smoke turns those suites red on a healthy tree,
+   * which is worse than not running them: it hides a real regression in noise.
    */
-  live?: { provider: string; model: string };
+  live?: { provider: string; model: string } | false;
 }
 
 export interface PrintModeRun {
@@ -189,12 +234,22 @@ function resolveReply(
 }
 
 /**
+ * Whether a faux call comes from a subagent session rather than the main one.
+ * Keyed on the `<active_agent name="…"/>` tag every subagent system prompt
+ * carries (`buildAgentPrompt`). Not on the `Agent` tool: `general-purpose`
+ * children have it too, since they may delegate.
+ */
+export function isSubagentContext(context: Context): boolean {
+  return getCurrentSystemPrompt(context.messages).includes("<active_agent name=");
+}
+
+/**
  * The common single-spawn flow as a responder. Routes by inspecting the calling
  * session's own context:
- *   - PARENT  (its tool set includes `Agent`):
+ *   - PARENT  (the main session):
  *       · `parentInitial` until an `Agent` tool result is in history (the spawn),
  *       · then `parentFinal` (the answer after the child reports back).
- *   - SUBAGENT (no `Agent` tool): `subagent`.
+ *   - SUBAGENT (`isSubagentContext`): `subagent`.
  * Each route may be a value or a `(ctx) => value` function.
  */
 export function routeBySession(routes: {
@@ -203,8 +258,7 @@ export function routeBySession(routes: {
   subagent: FauxReply | ((ctx: Context) => FauxReply);
 }): FauxResponder {
   return (context) => {
-    const isParent = (context.tools ?? []).some((t) => t.name === "Agent");
-    if (!isParent) return resolveReply(routes.subagent, context);
+    if (isSubagentContext(context)) return resolveReply(routes.subagent, context);
     const spawned = context.messages.some(
       (m) => m.role === "toolResult" && (m as { toolName?: string }).toolName === "Agent",
     );
@@ -236,6 +290,9 @@ const DEFAULT_SYSTEM_PROMPT =
   "You are a headless orchestrator. Use the Agent tool to delegate, then report the result.";
 
 function isLive(options: RunPrintModeOptions): boolean {
+  // An explicit `false` wins over the env var — the env var is a blanket switch,
+  // and a suite that pins itself faux is stating something the switch can't know.
+  if (options.live === false) return false;
   return Boolean(options.live) || /^(1|true|yes)$/i.test(process.env.PI_E2E_LIVE ?? "");
 }
 
@@ -248,8 +305,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const ownsCwd = options.cwd == null;
   const cwd = options.cwd ?? mkdtempSync(join(tmpdir(), "subagents-print-"));
 
-  // chdir into cwd: the extension discovers .pi/agents/*.md from process.cwd()
-  // (not ctx.cwd), and re-reads it on every Agent invocation — so a custom agent
+  // chdir into cwd: the extension discovers project custom agents from process.cwd()
+  // (not ctx.cwd), and re-reads them on every Agent invocation — so a custom agent
   // is only spawnable if process.cwd() points at the dir holding it. Restored on
   // dispose. (Vitest isolates test files per process, so this doesn't race.)
   const prevCwd = process.cwd();
@@ -269,40 +326,42 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   let faux: ReturnType<typeof registerFauxProvider> | undefined;
   let model: Model<string> | undefined;
   let modelRegistry: unknown;
+  let modelRuntime: unknown;
   if (live) {
     // Explicit pin wins (options.live or PI_PROVIDER + PI_MODEL). Otherwise leave
     // `model` undefined: createAgentSession then calls findInitialModel() against
     // the real, auth-backed registry + your local settings default — i.e. it
     // picks up whatever your `pi` install is logged into, no env needed.
-    const provider = options.live?.provider ?? process.env.PI_PROVIDER;
-    const modelId = options.live?.model ?? process.env.PI_MODEL;
+    // `live: false` never reaches here (isLive returned false), but narrow it
+    // away rather than asserting: the pin is a plain option, not a type-level fact.
+    const pin = options.live || undefined;
+    const provider = pin?.provider ?? process.env.PI_PROVIDER;
+    const modelId = pin?.model ?? process.env.PI_MODEL;
     if (provider && modelId) {
       // getModel's overloads need the concrete provider literal; cast through.
-      model = (getModel as (p: string, m: string) => Model<string>)(provider, modelId);
+      // Since pi-ai 0.80 it is a static builtin-catalog lookup that returns
+      // undefined for unknown models — fail fast instead of letting
+      // createAgentSession silently substitute another model.
+      model = (getModel as (p: string, m: string) => Model<string> | undefined)(provider, modelId);
+      if (!model) {
+        throw new Error(
+          `runPrintMode (live mode): model "${provider}/${modelId}" not found in the builtin catalog`,
+        );
+      }
     }
-    modelRegistry = undefined; // let createAgentSession build the real, auth-backed registry
+    // Let createAgentSession build the real, auth-backed registry/runtime.
+    modelRegistry = undefined;
+    modelRuntime = undefined;
   } else {
     if (!options.steps && !options.respond) {
       throw new Error("runPrintMode (faux mode): provide `respond` or `steps`");
     }
     faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux-1", contextWindow: 200_000 }] });
     model = faux.getModel();
-    // Structural faux registry (matches the existing e2e suites): the parent
+    // Structural faux registry + runtime (see faux-model-backend.ts): the parent
     // session uses `model` directly; subagents inherit it via ctx.model since
     // resolveDefaultModel falls back to the parent model when no model is pinned.
-    modelRegistry = {
-      find: () => model,
-      getAll: () => [model],
-      getAvailable: () => [model],
-      hasConfiguredAuth: () => true,
-      isUsingOAuth: () => false,
-      // createAgentSession's injected streamFn checks `auth.ok` and throws
-      // Error(auth.error) otherwise — so the `ok: true` flag is mandatory, not
-      // cosmetic. Without it the turn dies before streaming (empty error message).
-      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "faux", headers: {} }),
-      registerProvider: () => {},
-      unregisterProvider: () => {},
-    };
+    ({ modelRegistry, modelRuntime } = fauxModelBackend(model));
 
     // Pad the response queue: one context-branching responder per expected model
     // call. The queue is a single FIFO shared by parent + child, but every entry
@@ -316,8 +375,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
         throw new Error("runPrintMode (faux mode): provide `respond` or `steps`");
       }
       const max = options.maxModelCalls ?? 16;
-      const factory: FauxResponseStep = async (context, _opts, state) =>
-        toAssistantMessage(await respond(context, state));
+      const factory: FauxResponseStep = async (context, opts, state) =>
+        toAssistantMessage(await respond(context, state, opts));
       faux.setResponses(Array.from({ length: max }, () => factory));
     }
   }
@@ -328,7 +387,9 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,
-    additionalExtensionPaths: [EXTENSION_PATH],
+    additionalExtensionPaths: [EXTENSION_PATH, ...(options.extensionPaths ?? [])],
+    extensionFactories: options.extensionFactories,
+    eventBus: options.eventBus,
     systemPromptOverride: () => options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     appendSystemPromptOverride: () => [],
     noPromptTemplates: true,
@@ -336,6 +397,10 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     noContextFiles: true,
   });
   await loader.reload();
+  // What pi's CLI does with `--name=value` once the extensions are loaded.
+  for (const [name, value] of Object.entries(options.flags ?? {})) {
+    loader.getExtensions().runtime.flagValues.set(name, value);
+  }
 
   // Run any test-supplied registration (e.g. loadCustomAgents) now that globals
   // are isolated but before the parent turn spawns anything.
@@ -345,16 +410,21 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     cwd,
     agentDir,
     model,
-    // Structural faux registry in faux mode; undefined in live mode (defaults).
+    // Structural faux registry/runtime in faux mode; undefined in live mode (defaults).
     modelRegistry: modelRegistry as any,
+    modelRuntime: modelRuntime as any,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     // Live: real settings so an omitted model resolves to your local default
     // (settingsManager.getDefaultModel) and retries/compaction match your config.
     // Faux: in-memory, deterministic, no disk.
     settingsManager: live
       ? SettingsManager.create(cwd, agentDir)
-      : SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      : SettingsManager.inMemory({
+          compaction: { enabled: false },
+          retry: { enabled: false },
+          ...(options.defaultTools ? { defaultTools: options.defaultTools } : {}),
+        }),
   });
   session.setSessionName("print-mode-host");
 
@@ -365,6 +435,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const manager = (globalThis as Record<symbol, unknown>)[MANAGER_KEY] as
     | ManagerHandle
     | undefined;
+  options.onParentSession?.(session, manager);
 
   // --- subagent hold condition (the pi-chonky-step monkey-patch) ---
   // Block the parent agent loop while background subagents are still running, so
@@ -404,41 +475,6 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
   const onAbort = () => session.abort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
-  // --- drive the turn under a wall-clock guard ---
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`print-mode runner timed out after ${timeoutMs}ms`)), timeoutMs);
-  });
-  try {
-    await Promise.race([
-      (async () => {
-        await session.prompt(options.prompt);
-        // Fallback for when the hold patch is unavailable: catch any subagents
-        // still running after prompt() returns and process their results.
-        if (hold) {
-          while (manager?.hasRunning()) {
-            await manager.waitForAll();
-            await session.prompt("Background agents have completed. Process their results.");
-          }
-        }
-      })(),
-      timeout,
-    ]);
-  } finally {
-    clearTimeout(timer);
-    unsubscribe();
-    options.signal?.removeEventListener("abort", onAbort);
-  }
-
-  if (!responseText.trim()) {
-    responseText = lastAssistantText(session);
-  }
-
-  // Snapshot subagent records (manager exposes them via the extension session,
-  // but the cross-package handle only exposes getRecord — read listAgents off
-  // the underlying manager if reachable, else fall back to an empty list).
-  const subagents = snapshotSubagents(manager);
-
   const dispose = async () => {
     // Emit session_shutdown FIRST so extensions tear down cleanly — in live mode
     // the real env loads global extensions (e.g. a status-bar) whose background
@@ -470,8 +506,68 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) await removeSessionDir(cwd);
   };
+
+  // --- drive the turn under a wall-clock guard ---
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let failed = false;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const stillRunning = manager?.hasRunning() ? " (background subagents still running)" : "";
+      reject(new Error(`print-mode runner timed out after ${timeoutMs}ms${stillRunning}`));
+    }, timeoutMs);
+  });
+  try {
+    await Promise.race([
+      (async () => {
+        await session.prompt(options.prompt);
+        // Fallback for when the hold patch is unavailable: catch any subagents
+        // still running after prompt() returns and process their results.
+        if (hold) {
+          while (!failed && manager?.hasRunning()) {
+            await manager.waitForAll();
+            // prompt() resolves (not rejects) on abort, so after a timeout this
+            // orphaned race arm keeps running — never re-prompt a torn-down session.
+            if (failed) break;
+            await session.prompt("Background agents have completed. Process their results.");
+          }
+        }
+      })(),
+      timeout,
+    ]);
+  } catch (err) {
+    // On timeout (or any turn failure) we throw, so the caller never receives
+    // the dispose handle — without this, a live session and its background
+    // subagents would keep streaming after the test already failed. Subagents
+    // are aborted by dispose()'s session_shutdown emit (the extension's
+    // shutdown handler calls manager.abortAll()).
+    failed = true;
+    try {
+      session.abort();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await dispose();
+    } catch {
+      /* ignore — the turn error below is the diagnostic that matters */
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    unsubscribe();
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+
+  if (!responseText.trim()) {
+    responseText = lastAssistantText(session);
+  }
+
+  // Snapshot subagent records (manager exposes them via the extension session,
+  // but the cross-package handle only exposes getRecord — read listAgents off
+  // the underlying manager if reachable, else fall back to an empty list).
+  const subagents = snapshotSubagents(manager);
 
   return {
     responseText: responseText.trim(),
@@ -489,10 +585,19 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
  * own output; for a background spawn it's the "started in background" envelope.
  */
 export function agentToolResults(session: AgentSession): string[] {
+  return toolResultsNamed(session, "Agent");
+}
+
+/**
+ * The same, for any tool by name — `SubagentWorkflow`'s launch envelope is read
+ * exactly the way an `Agent` spawn's is, and duplicating the walk to say so
+ * would leave two copies to keep in step with pi's message shape.
+ */
+export function toolResultsNamed(session: AgentSession, toolName: string): string[] {
   const out: string[] = [];
   for (const msg of session.messages) {
     if (msg.role !== "toolResult") continue;
-    if ((msg as { toolName?: string }).toolName !== "Agent") continue;
+    if ((msg as { toolName?: string }).toolName !== toolName) continue;
     const text = (msg.content as Array<{ type?: string; text?: string }>)
       .map((b) => (b.type === "text" ? (b.text ?? "") : ""))
       .join("");
@@ -537,11 +642,24 @@ export function invokedToolNames(session: AgentSession): string[] {
  * `subagent_type`) rather than just that *some* spawn happened.
  */
 export function agentToolCalls(session: AgentSession): Array<Record<string, unknown>> {
+  return toolCallsNamed(session, "Agent");
+}
+
+/**
+ * The same, for any tool by name. A live workflow smoke has to read the
+ * `SubagentWorkflow` call's own arguments — whether it carried `script` or
+ * `name` is the difference between two different code paths, and a model that
+ * merely *narrates* running a workflow leaves no call here at all.
+ */
+export function toolCallsNamed(
+  session: AgentSession,
+  toolName: string,
+): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   for (const msg of session.messages) {
     if (msg.role !== "assistant") continue;
     for (const block of msg.content as Array<{ type?: string; name?: string; arguments?: unknown }>) {
-      if (block.type === "toolCall" && block.name === "Agent") {
+      if (block.type === "toolCall" && block.name === toolName) {
         out.push((block.arguments ?? {}) as Record<string, unknown>);
       }
     }

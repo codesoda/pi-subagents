@@ -5,7 +5,6 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   appendSubagentLineage,
-  attachParentSession,
   SUBAGENT_LINEAGE_CUSTOM_TYPE,
 } from "../src/session-lineage.js";
 
@@ -20,9 +19,7 @@ describe("persisted subagent session lineage", () => {
   it("writes one child file with Pi parentSession and nested lineage metadata", () => {
     tempDir = mkdtempSync(join(tmpdir(), "pi-subagents-lineage-"));
     const sessionDir = join(tempDir, "sessions");
-    const manager = SessionManager.create(tempDir, sessionDir);
-
-    attachParentSession(manager, "/sessions/parent.jsonl");
+    const manager = SessionManager.create(tempDir, sessionDir, { parentSession: "/sessions/parent.jsonl" });
     appendSubagentLineage(manager, "child-agent", "reviewer", {
       parentSessionId: "parent-session",
       parentSessionFile: "/sessions/parent.jsonl",
